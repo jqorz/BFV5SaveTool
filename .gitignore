@@ -1,0 +1,9 @@
+# Python 运行产物
+__pycache__/
+*.pyc
+
+# 运行时生成的文件：备份、配置、错误日志
+backups/
+config.json
+error.log
+/.idea/
