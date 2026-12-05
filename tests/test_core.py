@@ -137,7 +137,7 @@ class BackupTests(TempDirs):
         info, skipped = self.manager.create_backup('auto', force=True)
         self.assertIsNotNone(info)
         self.assertFalse(skipped)
-        self.assertEqual(info.trigger_name, '恢复前')
+        self.assertEqual(info.trigger_name, '自动')
         self.assertEqual(len(self.manager.list_backups()), 2)
 
     def test_skip_can_be_turned_off(self):
@@ -327,6 +327,161 @@ class RestoreTests(TempDirs):
         self._corrupt(info.path, core.META_NAME)
         self.assertIn(info, self.manager.list_backups())
         self.assertIsNone(self.manager.fingerprint_of(info))
+
+
+PROFILE_HEADER = b'FBCHUNKS\x01\x00\x08\x00\x00\x00\x00\x80'     # 真实存档的文件头
+
+
+def profile_image(state):
+    """一个仿真的存档镜像：文件头 + 状态 + 填充，总长固定，和真实存档一样「定长」。"""
+    return PROFILE_HEADER + state.encode('ascii').ljust(32, b'\0') + bytes(1000)
+
+
+class FinalizeTests(TempDirs):
+    """把临时存档里的进度写成正式存档（游戏退出后必须做，否则下一局读不到进度）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.set_save('PROFSAVE', 'old', BASE_TIME)
+        self.set_save('PROFSAVE_tmp', 'new', BASE_TIME + 5 * 10 ** 9)
+
+    def set_save(self, name, state, mtime):
+        self.write_save(name, profile_image(state), mtime)
+
+    def test_temp_newer_than_profile_means_progress_is_pending(self):
+        self.assertTrue(self.manager.temp_save_pending())
+        self.set_save('PROFSAVE_tmp', 'new', BASE_TIME)             # 时间相同：说明已经写入过正式存档
+        self.assertFalse(self.manager.temp_save_pending())
+        self.set_save('PROFSAVE_tmp', 'new', BASE_TIME - 10 ** 9)   # 临时存档更旧：没什么可写
+        self.assertFalse(self.manager.temp_save_pending())
+        os.remove(os.path.join(self.save_dir, 'PROFSAVE_tmp'))
+        self.assertFalse(self.manager.temp_save_pending())
+        os.remove(os.path.join(self.save_dir, 'PROFSAVE'))
+        self.set_save('PROFSAVE_tmp', 'new', BASE_TIME - 10 ** 9)   # 连正式存档都没有：临时存档就是进度
+        self.assertTrue(self.manager.temp_save_pending())
+
+    def test_finalize_writes_temp_into_profile_and_keeps_the_game_save_time(self):
+        self.write_save('PROFSAVE_profile', b'settings', BASE_TIME + 10 ** 9)
+        changed, message = self.manager.finalize_temp_save()
+        self.assertTrue(changed)
+        self.assertIn('游戏最后保存于', message)
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE')), profile_image('new'))
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE_tmp')), profile_image('new'))   # 临时存档留着不动
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE_profile')), b'settings')
+        temp_stat = os.stat(os.path.join(self.save_dir, 'PROFSAVE_tmp'))
+        profile_stat = os.stat(os.path.join(self.save_dir, 'PROFSAVE'))
+        self.assertEqual(profile_stat.st_mtime_ns, temp_stat.st_mtime_ns)
+        self.assertFalse(self.manager.temp_save_pending())
+        self.assertEqual(sorted(os.listdir(self.save_dir)),
+                         ['PROFSAVE', 'PROFSAVE_profile', 'PROFSAVE_tmp'])        # 没有留下临时文件
+
+    def test_finalize_does_nothing_when_profile_is_already_up_to_date(self):
+        self.set_save('PROFSAVE', 'new', BASE_TIME + 5 * 10 ** 9)
+        before = os.stat(os.path.join(self.save_dir, 'PROFSAVE'))
+        self.assertEqual(self.manager.finalize_temp_save(), (False, '正式存档已经是最新的，不需要写入'))
+        after = os.stat(os.path.join(self.save_dir, 'PROFSAVE'))
+        self.assertEqual((after.st_mtime_ns, after.st_size), (before.st_mtime_ns, before.st_size))
+
+    def test_finalize_does_nothing_without_temp_save(self):
+        os.remove(os.path.join(self.save_dir, 'PROFSAVE_tmp'))
+        before = read_file(os.path.join(self.save_dir, 'PROFSAVE'))
+        self.assertEqual(self.manager.finalize_temp_save(), (False, '没有找到临时存档，不需要写入'))
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE')), before)
+
+    def test_finalize_creates_missing_profile(self):
+        os.remove(os.path.join(self.save_dir, 'PROFSAVE'))
+        changed, _ = self.manager.finalize_temp_save()
+        self.assertTrue(changed)
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE')), profile_image('new'))
+
+    def test_finalize_rejects_truncated_temp_save(self):
+        """游戏被强行结束时临时存档可能只写了一半：这种情况不能拿去覆盖正式存档。"""
+        self.write_save('PROFSAVE_tmp', profile_image('new')[:-400], BASE_TIME + 5 * 10 ** 9)   # 文件头还在，结尾缺了一截
+        before = read_file(os.path.join(self.save_dir, 'PROFSAVE'))
+        with self.assertRaisesRegex(ValueError, '不完整'):
+            self.manager.finalize_temp_save()
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE')), before)
+        self.assertFalse([name for name in os.listdir(self.save_dir) if name.endswith('.bfv5tmp')])   # 没有留下临时文件
+
+    def test_finalize_rejects_files_that_are_not_save_games(self):
+        for bad in (b'not a save game'.ljust(len(profile_image('x')), b'\0'),             # 没有文件头
+                    b'',                                                                    # 空文件
+                    b'FBCHUNKS\x02' + profile_image('x')[9:]):                             # 版本不一样
+            self.write_save('PROFSAVE_tmp', bad, BASE_TIME + 5 * 10 ** 9)
+            before = read_file(os.path.join(self.save_dir, 'PROFSAVE'))
+            with self.assertRaises(ValueError):
+                self.manager.finalize_temp_save()
+            self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE')), before)
+
+    def test_finalize_retries_while_another_program_has_the_file_open(self):
+        real_replace = self.manager._replace_file
+        attempts = []
+
+        def flaky_replace(path, data, mtime_ns=None):
+            attempts.append(path)
+            if len(attempts) <= 2:
+                raise PermissionError('另一个程序正在使用此文件')
+            real_replace(path, data, mtime_ns)
+
+        with mock.patch.object(self.manager, '_replace_file', side_effect=flaky_replace), \
+                mock.patch.object(core.time, 'sleep') as sleep:
+            changed, _ = self.manager.finalize_temp_save()
+        self.assertTrue(changed)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE')), profile_image('new'))
+
+    def test_finalize_gives_up_when_the_file_stays_locked(self):
+        before = read_file(os.path.join(self.save_dir, 'PROFSAVE'))
+        with mock.patch.object(self.manager, '_replace_file', side_effect=PermissionError('busy')) as replace, \
+                mock.patch.object(core.time, 'sleep'):
+            with self.assertRaises(PermissionError):
+                self.manager.finalize_temp_save()
+        self.assertEqual(replace.call_count, core.FINALIZE_RETRIES)
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE')), before)
+
+    def test_finalize_refuses_a_temp_save_that_is_still_being_written(self):
+        """游戏还没完全退出时临时存档还在变：读了半天读到的是半截数据，这种情况不能写。"""
+        real_read = open
+        grows = {'n': 0}
+
+        def growing_open(path, *args, **kwargs):
+            handle = real_read(path, *args, **kwargs)
+            if str(path).endswith('PROFSAVE_tmp'):
+                original_read = handle.read
+
+                def read(*a):
+                    data = original_read(*a)
+                    grows['n'] += 1                              # 读完之后文件「变大了」
+                    return data
+                handle.read = read
+            return handle
+
+        def growing_stat(path, *args, **kwargs):
+            stat = real_stat(path, *args, **kwargs)
+            if str(path).endswith('PROFSAVE_tmp') and grows['n']:
+                return os.stat_result(stat[:6] + (stat.st_size + 1,) + stat[7:])
+            return stat
+
+        real_stat = os.stat
+        before = read_file(os.path.join(self.save_dir, 'PROFSAVE'))
+        with mock.patch.object(core, 'open', create=True, side_effect=growing_open), \
+                mock.patch.object(core.os, 'stat', side_effect=growing_stat):
+            with self.assertRaises(IOError):
+                self.manager.finalize_temp_save()
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE')), before)
+
+    def test_restore_then_finalize_brings_back_the_saved_progress(self):
+        """界面上「恢复所选」做的事：先恢复备份，再把备份里的进度写入正式存档。"""
+        self.set_save('PROFSAVE_tmp', 'checkpoint', BASE_TIME + 5 * 10 ** 9)
+        backup, _ = self.manager.create_backup('manual')
+        self.set_save('PROFSAVE_tmp', 'progress lost', BASE_TIME + 500 * 10 ** 9)
+        self.manager.restore_backup(backup.path)
+        self.assertTrue(self.manager.temp_save_pending())
+        changed, _ = self.manager.finalize_temp_save()
+        self.assertTrue(changed)
+        self.assertEqual(read_file(os.path.join(self.save_dir, 'PROFSAVE')), profile_image('checkpoint'))
+        self.assertFalse(self.manager.temp_save_pending())
 
 
 class HousekeepingTests(TempDirs):

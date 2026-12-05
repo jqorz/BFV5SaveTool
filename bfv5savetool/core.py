@@ -15,7 +15,13 @@ BACKUP_RE = re.compile(r'^bfv5_save_(\d{8}_\d{6})(?:_(\d+))?_(hotkey|manual|auto
 META_NAME = 'bfv5savetool_meta.json'      # 打包在 zip 里的元数据
 NOTES_NAME = 'notes.json'                 # 各份备份的备注，放在备份目录
 READ_RETRIES = 20                         # 游戏正在写存档时的重试次数
-TRIGGER_NAMES = {'hotkey': '快捷键', 'manual': '手动', 'auto': '恢复前'}
+TRIGGER_NAMES = {'hotkey': '快捷键', 'manual': '手动', 'auto': '自动'}
+
+PROFILE_NAME = 'PROFSAVE'         # 正式存档：游戏每次启动时读取的那一份
+TEMP_NAME = 'PROFSAVE_tmp'        # 临时存档：游戏只在运行期间往这里写进度，却从不把它换成正式存档
+HEADER_SIZE = 16                  # 存档文件头（FBCHUNKS + 版本信息）的长度，用来确认临时存档确实是存档
+PROFILE_MAGIC = b'FBCHUNKS'
+FINALIZE_RETRIES = 5              # 正式存档被别的程序占着（EA 云同步正在读）时的重试次数
 
 DEFAULT_CONFIG = {
     'save_dir': '',               # 留空 = 「文档\Battlefield V\settings」
@@ -25,6 +31,7 @@ DEFAULT_CONFIG = {
     'skip_unchanged': True,       # 存档内容和现有某份备份完全相同时，不再重复备份
     'sound': True,                # 备份后播放提示音
     'toast': True,                # 游戏内显示浮动提示
+    'auto_finalize': True,        # 游戏退出后自动把临时存档里的进度写入正式存档
 }
 
 
@@ -261,7 +268,7 @@ class BackupManager:
     def create_backup(self, trigger, force=False):
         """把存档目录打包成一份新备份。
 
-        :param trigger: 'hotkey'（快捷键）/ 'manual'（手动）/ 'auto'（恢复前自动做的安全备份）
+        :param trigger: 'hotkey'（快捷键）/ 'manual'（手动）/ 'auto'（改写存档之前自动做的安全备份）
         :param force: 为 True 时即使存档和现有备份一样也照常备份
         :return: (BackupInfo, False)；存档内容和现有某份备份完全一样而跳过时返回 (None, True)
         """
@@ -354,13 +361,28 @@ class BackupManager:
         os.makedirs(save_dir, exist_ok=True)
         for name, target, contents_of_file in contents:
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            tmp = target + '.bfv5tmp'
-            with open(tmp, 'wb') as f:
-                f.write(contents_of_file)
-            os.replace(tmp, target)
-            if name in mtimes:                       # 还原原来的修改时间
-                os.utime(target, ns=(mtimes[name], mtimes[name]))
+            self._replace_file(target, contents_of_file, mtimes.get(name))     # 顺便还原原来的修改时间
         return len(contents)
+
+    @staticmethod
+    def _replace_file(path, data, mtime_ns=None):
+        """用 data 替换 path，之后把修改时间设成 mtime_ns（None = 保持现在的时间）。
+
+        先写同目录下的临时文件，写完再换名：任何时刻 path 都要么是旧内容、要么是完整的新内容，
+        正在读这个文件的程序（EA 的云同步）不会读到一半的内容。
+        """
+        tmp = path + '.bfv5tmp'
+        try:
+            with open(tmp, 'wb') as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            _remove_quietly(tmp)
+            raise
+        if mtime_ns is not None:
+            os.utime(path, ns=(mtime_ns, mtime_ns))
 
     def _restore_target(self, member):
         """zip 成员名 → 存档目录下的目标路径；有路径穿越嫌疑（..、绝对路径等）时返回 None。"""
@@ -368,6 +390,67 @@ class BackupManager:
         if any(part in ('', '.', '..') or ':' in part for part in parts):
             return None
         return os.path.join(self.config.save_dir, *parts)
+
+    # ---- 把临时存档写入正式存档 ----
+
+    def profile_paths(self):
+        """(正式存档路径, 临时存档路径)。"""
+        return (os.path.join(self.config.save_dir, PROFILE_NAME),
+                os.path.join(self.config.save_dir, TEMP_NAME))
+
+    def temp_save_pending(self):
+        """游戏有没有留下还没写入正式存档的进度：临时存档存在，并且比正式存档新。"""
+        profile, temp = self.profile_paths()
+        try:
+            temp_mtime = os.stat(temp).st_mtime_ns
+            try:
+                profile_mtime = os.stat(profile).st_mtime_ns
+            except FileNotFoundError:
+                return True                         # 有临时存档，但连正式存档都还没有
+            return temp_mtime > profile_mtime
+        except OSError:
+            return False                            # 没有临时存档，或者读不到：当作没有待写入的进度
+
+    def finalize_temp_save(self):
+        """把游戏留在临时存档里的进度写成正式存档，返回 (是否改动了正式存档, 给人看的说明)。
+
+        游戏只在运行期间往 PROFSAVE_tmp 里写进度，下次启动却只读 PROFSAVE。所以游戏退出后要在这里
+        把临时存档「转正」，否则这一局的进度下次启动就没了。调用方必须先确认游戏已经退出。
+
+        两者是同一种定长镜像：内容相同就不动；大小或文件头和正式存档对不上（多半是写到一半）就拒绝写入。
+        """
+        profile, temp = self.profile_paths()
+        try:
+            before = os.stat(temp)
+        except FileNotFoundError:
+            return False, '没有找到临时存档，不需要写入'
+        with open(temp, 'rb') as f:
+            data = f.read()
+        after = os.stat(temp)
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise IOError('临时存档正在被写入（游戏还没有完全退出？），请稍后再试')
+        try:
+            with open(profile, 'rb') as f:
+                current = f.read()
+        except FileNotFoundError:
+            current = None                         # 还没有正式存档：直接用临时存档生成一份
+        if data == current:
+            return False, '正式存档已经是最新的，不需要写入'
+        if not data.startswith(PROFILE_MAGIC):
+            raise ValueError('临时存档不是战地5的存档文件，没有写入正式存档')
+        if current is not None and (len(data) != len(current) or data[:HEADER_SIZE] != current[:HEADER_SIZE]):
+            raise ValueError('临时存档不完整：大小或文件头和正式存档对不上（多半是游戏写到一半），没有写入正式存档')
+
+        for attempt in range(FINALIZE_RETRIES):
+            try:
+                self._replace_file(profile, data, before.st_mtime_ns)       # 保留游戏写入临时存档时的时间
+                break
+            except PermissionError:               # EA 的云同步之类正好在读这个文件
+                if attempt == FINALIZE_RETRIES - 1:
+                    raise
+                time.sleep(0.5)
+        saved = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(before.st_mtime))
+        return True, '已把临时存档里的进度写入正式存档（游戏最后保存于 %s）' % saved
 
     # ---- 删除 ----
 

@@ -12,6 +12,8 @@ from .core import TRIGGER_NAMES, BackupManager, format_size
 from .hotkey import MAIN_KEYS, MODIFIER_ORDER, HotkeyListener, hotkey_display
 
 FONT_FAMILY = 'Microsoft YaHei UI'
+FINALIZE_DELAY_MS = 10_000         # 游戏退出后等多久再写入正式存档：给 EA 的云同步留出收尾时间
+FINALIZE_RETRY_MS = 1000           # 上一个备份还没做完时，隔多久再试
 
 
 class App:
@@ -34,6 +36,7 @@ class App:
         self._reported_native_error = None
         self._closing = False
         self._hidden_hint_shown = False
+        self._game_was_running = False          # 上一秒游戏是否在运行：用来发现「游戏刚退出」
         self._pending_after = {}                  # callback 名 → 还没执行的 root.after 的编号，退出时统一取消
         self._scale = win32.system_dpi() / 96.0
 
@@ -56,10 +59,18 @@ class App:
         self._log('存档目录：%s' % config.save_dir)
         self._log('战地5窗口在前台时按 %s 即可备份。关闭本窗口后程序留在托盘继续监听。'
                   % hotkey_display(config.get('hotkey')))
+        self._game_was_running = self.hotkey.game_running
+        if config.get('auto_finalize'):
+            self._log('游戏退出后，这一局的进度会自动写入正式存档。')
+            if self.manager.temp_save_pending():      # 上次玩的时候本程序没开着，进度还留在临时存档里
+                self._log('发现上一次游戏留下的进度还没有写入正式存档，%d 秒后自动写入。'
+                          % (FINALIZE_DELAY_MS // 1000))
+                self._schedule(FINALIZE_DELAY_MS, self._finalize_later)
         if start_hidden:
             self._hidden_hint_shown = True
             self.native.balloon('战地5 存档管理器',
-                                '正在后台运行：游戏里按 %s 备份存档。' % hotkey_display(config.get('hotkey')))
+                                '正在后台运行：游戏里按 %s 备份存档，游戏退出后自动保存进度。'
+                                % hotkey_display(config.get('hotkey')))
         self._schedule(100, self._poll_events)
         self._schedule(1000, self._tick)
 
@@ -86,7 +97,7 @@ class App:
         root = self.root
         px = self.px
         root.title('战地5 存档管理器')
-        root.minsize(px(700), px(540))
+        root.minsize(px(700), px(600))
         self._images = icon.tk_images(root)       # 必须保存引用，否则图片会被回收
         root.iconphoto(True, *self._images)
 
@@ -123,6 +134,8 @@ class App:
         ttk.Button(box, text='刷新', command=self._refresh_save_info).grid(row=1, column=2, padx=(px(8), 0))
         self._pending_label = ttk.Label(box, style='Hint.TLabel')
         self._pending_label.grid(row=2, column=0, columnspan=3, sticky='w', pady=(px(4), 0))
+        self._finalize_label = ttk.Label(box, style='Hint.TLabel')
+        self._finalize_label.grid(row=3, column=0, columnspan=3, sticky='w', pady=(px(2), 0))
         return box
 
     def _build_hotkey_box(self, parent):
@@ -159,6 +172,16 @@ class App:
         self._sound_check = switch('备份后播放提示音', 'sound', 1, 2)
         self._toast_check = switch('游戏内显示浮动提示', 'toast', 3, 2)
         self._skip_check = switch('存档没有变化时不重复备份', 'skip_unchanged', 5, 2)
+
+        auto_var = tk.BooleanVar(value=bool(self.config.get('auto_finalize')))
+
+        def apply_auto_finalize():
+            self.config.set('auto_finalize', auto_var.get())
+            self._refresh_save_info()
+
+        self._auto_check = ttk.Checkbutton(box, text='游戏退出后自动把这一局的进度写入正式存档', variable=auto_var,
+                                           command=apply_auto_finalize)
+        self._auto_check.grid(row=2, column=1, columnspan=5, sticky='w', pady=(px(2), 0))
         return box
 
     def _build_backup_box(self, parent):
@@ -175,6 +198,8 @@ class App:
         self._note_btn = ttk.Button(bar, text='修改备注', command=self.edit_note, state='disabled')
         for button in (self._restore_btn, self._delete_btn, self._note_btn):
             button.pack(side='left', padx=(px(8), 0))
+        self._finalize_btn = ttk.Button(bar, text='写入正式存档', command=self.finalize_now)
+        self._finalize_btn.pack(side='left', padx=(px(8), 0))
         ttk.Button(bar, text='打开备份目录',
                    command=lambda: self._open_path(self.config.backup_dir)).pack(side='left', padx=(px(24), 0))
         self._count_var = tk.StringVar()
@@ -250,6 +275,10 @@ class App:
         self._refresh_status()
         if self.manager.backup_names() != [info.name for info in self._backups]:
             self._reload_backups()
+        running = self.hotkey.game_running
+        if self._game_was_running and not running:
+            self._on_game_exited()
+        self._game_was_running = running
         if not self._closing:
             self._schedule(1000, self._tick)
 
@@ -268,12 +297,30 @@ class App:
             self._refresh_save_info()
         elif kind == 'backup-failed':
             self._log('%s备份失败：%s' % (TRIGGER_NAMES[event[1]], event[2]), 'error')
-        elif kind == 'restore-done':
-            _, info, safety, count = event
-            self._log('已恢复 %s（%d 个文件）。恢复前的存档已另存为 %s' % (info.name, count, safety.name), 'ok')
+        elif kind == 'finalize-done':
+            _, safety, changed, message = event
+            if not changed:
+                self._log(message, 'muted')
+            else:
+                self._log(message + ('，写入前的存档已另存为 %s' % safety.name if safety else ''), 'ok')
+                if self._is_hidden():
+                    self.native.balloon('战地5 存档管理器', '本局进度已写入正式存档，下次启动游戏会从这里继续。')
             self._reload_backups()
             self._refresh_save_info()
-            messagebox.showinfo('恢复完成', '已恢复：%s\n\n恢复前的存档已自动备份为：\n%s' % (info.name, safety.name),
+        elif kind == 'finalize-failed':
+            self._log('写入正式存档失败：%s' % event[1], 'error')
+            if self._is_hidden():
+                self.native.balloon('战地5 存档管理器', '进度没能写入正式存档。下次启动游戏前，请在本程序里点「写入正式存档」。')
+        elif kind == 'restore-done':
+            _, info, safety, count, finalized = event
+            text = '已恢复 %s（%d 个文件）。恢复前的存档已另存为 %s' % (info.name, count, safety.name)
+            if finalized[0]:
+                text += '；' + finalized[1]
+            self._log(text + '。', 'ok')
+            self._reload_backups()
+            self._refresh_save_info()
+            messagebox.showinfo('恢复完成', '已恢复：%s\n\n恢复前的存档已自动备份为：\n%s%s'
+                                % (info.name, safety.name, '\n\n' + finalized[1] + '。' if finalized[0] else ''),
                                 parent=self.root)
         elif kind == 'restore-failed':
             self._log('恢复失败：%s' % event[2], 'error')
@@ -302,6 +349,10 @@ class App:
         if not hwnd or not win32.set_foreground_window(hwnd):
             root.attributes('-topmost', True)
             root.after(400, lambda: root.attributes('-topmost', False))
+
+    def _is_hidden(self):
+        """主窗口是不是收在托盘里（用户看不到日志，重要的事情要用气泡提示）。"""
+        return self.root.state() == 'withdrawn'
 
     def quit(self):
         """彻底退出：停掉后台线程、移除托盘图标。"""
@@ -348,6 +399,63 @@ class App:
         if self.config.get('sound'):
             notify.play_sound(kind)
 
+    # ---- 写入正式存档 ----
+    #
+    # 战地5只在运行期间把进度写进临时存档 PROFSAVE_tmp，下次启动却只读正式存档 PROFSAVE。
+    # 所以游戏一退出，就要趁它下次启动之前把临时存档里的进度写成正式存档，否则这一局白玩。
+
+    def _on_game_exited(self):
+        if not self.config.get('auto_finalize') or not self.manager.temp_save_pending():
+            return
+        self._log('战地5已退出，%d 秒后把这一局的进度写入正式存档。' % (FINALIZE_DELAY_MS // 1000))
+        self._schedule(FINALIZE_DELAY_MS, self._finalize_later)
+
+    def _finalize_later(self):
+        """到了预定的时间：确认游戏确实退出了，再在后台线程里写入。"""
+        if self._closing:
+            return
+        if self.hotkey.game_running:
+            self._game_was_running = True               # 等它这次真正退出时再写
+            self._log('战地5正在运行，这次没有写入正式存档。', 'muted')
+            return
+        if not self._backup_lock.acquire(blocking=False):
+            self._schedule(FINALIZE_RETRY_MS, self._finalize_later)     # 等正在进行的备份/恢复做完
+            return
+        threading.Thread(target=self._finalize_worker, daemon=True, name='finalize').start()
+
+    def _finalize_worker(self):
+        try:
+            if not self.manager.temp_save_pending():
+                self.events.put(('finalize-done', None, False, '正式存档已经是最新的，不需要写入。'))
+                return
+            safety, _ = self.manager.create_backup('auto')
+            changed, message = self.manager.finalize_temp_save()
+        except Exception as e:
+            self.events.put(('finalize-failed', '%s: %s' % (type(e).__name__, e)))
+        else:
+            self.events.put(('finalize-done', safety, changed, message))
+        finally:
+            self._backup_lock.release()
+
+    def finalize_now(self):
+        """「写入正式存档」按钮：手动把临时存档里的进度写成正式存档。"""
+        if self.hotkey.game_running:
+            messagebox.showwarning('战地5正在运行',
+                                   '请先完全退出战地5。游戏运行期间还会继续写临时存档，现在写入的进度不完整。',
+                                   parent=self.root)
+            return
+        if not self.manager.temp_save_pending():
+            messagebox.showinfo('写入正式存档', '正式存档已经是最新的，不需要写入。', parent=self.root)
+            return
+        text = ('战地5只在运行期间把进度写进临时存档，下次启动时只读正式存档。\n\n'
+                '现在把临时存档里的进度写入正式存档？\n\n写入前会先把当前存档自动备份一份。')
+        if not messagebox.askyesno('写入正式存档', text, parent=self.root):
+            return
+        if not self._backup_lock.acquire(blocking=False):
+            self._log('上一个备份还没完成，现在不能写入。', 'muted')
+            return
+        threading.Thread(target=self._finalize_worker, daemon=True, name='finalize').start()
+
     def _reload_backups(self):
         self._backups = self.manager.list_backups()
         tree = self.tree
@@ -386,13 +494,16 @@ class App:
     def _refresh_save_info(self):
         try:
             fingerprint = self.manager.scan_save()
+            pending = self.manager.temp_save_pending()
         except OSError as e:
             self._save_info_var.set('读取失败：%s' % (e.strerror or e))
             self._pending_label.configure(text='', style='Hint.TLabel')
+            self._finalize_label.configure(text='', style='Hint.TLabel')
             return
         if not fingerprint:
             self._save_info_var.set('存档目录是空的，或者不存在')
             self._pending_label.configure(text='', style='Hint.TLabel')
+            self._finalize_label.configure(text='', style='Hint.TLabel')
             return
         total = sum(size for _, size, _ in fingerprint)
         last_write = max(mtime for _, _, mtime in fingerprint)
@@ -407,6 +518,19 @@ class App:
         else:
             text, style = '当前存档还没有备份过，按 %s 可以把现在的进度备份下来。' % hotkey, 'Warn.TLabel'
         self._pending_label.configure(text=text, style=style)
+        # 临时存档比正式存档新 = 这一局的进度还没写入正式存档，下次启动游戏时读不到
+        if not pending:
+            text, style = '', 'Hint.TLabel'
+        elif self.config.get('auto_finalize'):
+            if self.hotkey.game_running:
+                text, style = '这一局的进度还在临时存档里，游戏退出后会自动写入正式存档。', 'Hint.TLabel'
+            else:
+                text, style = '临时存档里有还没写入正式存档的进度，马上自动写入。', 'Warn.TLabel'
+        elif self.hotkey.game_running:
+            text, style = '这一局的进度只在临时存档里。游戏退出后点「写入正式存档」，否则下次启动会丢。', 'Warn.TLabel'
+        else:
+            text, style = '临时存档里有还没写入正式存档的进度。点「写入正式存档」，否则下次启动游戏会丢。', 'Warn.TLabel'
+        self._finalize_label.configure(text=text, style=style)
 
     def _matching_backup(self, fingerprint):
         """当前存档和哪份备份的内容完全一样，没有则返回 None。
@@ -461,6 +585,8 @@ class App:
             return
         text = ('将用这份备份覆盖当前存档：\n\n%s　%s\n\n恢复前会先把当前存档自动备份一份，随时可以恢复回来。'
                 % (info.time.strftime('%Y-%m-%d %H:%M:%S'), self._notes.get(info.name, '')))
+        if self.config.get('auto_finalize'):
+            text += '\n\n这份备份里的进度会写入正式存档，游戏下次启动时从那里继续。'
         if not messagebox.askyesno('恢复存档', text, parent=self.root):
             return
         if not self._backup_lock.acquire(blocking=False):
@@ -472,10 +598,12 @@ class App:
         try:
             safety, _ = self.manager.create_backup('auto', force=True)
             count = self.manager.restore_backup(info.path)
+            # 备份里的进度在它的临时存档里；不写入正式存档的话，游戏启动时读不到
+            finalized = self.manager.finalize_temp_save() if self.config.get('auto_finalize') else (False, '')
         except Exception as e:
             self.events.put(('restore-failed', info, '%s: %s' % (type(e).__name__, e)))
         else:
-            self.events.put(('restore-done', info, safety, count))
+            self.events.put(('restore-done', info, safety, count, finalized))
         finally:
             self._backup_lock.release()
 
